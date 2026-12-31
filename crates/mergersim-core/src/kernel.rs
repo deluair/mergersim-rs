@@ -110,3 +110,90 @@ impl MixedBuffer {
         )
     }
 }
+
+/// Integrate conditional logit probabilities with pre-exponentiated utilities.
+/// exp_mu has one contiguous product row per agent. The caller bounds both
+/// exponents to avoid overflow and supplies normalized positive masses.
+pub fn integrate(exp_mu: &[f64], base: &[f64], mass: &[f64], shares: &mut [f64]) {
+    let n = base.len();
+    assert!(n > 0 && shares.len() == n && exp_mu.len() == mass.len() * n);
+    shares.fill(0.);
+    // Fuse four agent contributions to share one load and store per product.
+    let mut rows = exp_mu.chunks_exact(4 * n);
+    let (weights, tail) = mass.as_chunks::<4>();
+    for (block, w) in rows.by_ref().zip(weights) {
+        let (a, rest) = block.split_at(n);
+        let (b, rest) = rest.split_at(n);
+        let (c, d) = rest.split_at(n);
+        let wa = w[0] / (1. + product(a, base));
+        let wb = w[1] / (1. + product(b, base));
+        let wc = w[2] / (1. + product(c, base));
+        let wd = w[3] / (1. + product(d, base));
+        for i in 0..n {
+            shares[i] = a[i].mul_add(
+                wa,
+                b[i].mul_add(wb, c[i].mul_add(wc, d[i].mul_add(wd, shares[i]))),
+            );
+        }
+    }
+    for (row, &w) in rows.remainder().chunks_exact(n).zip(tail) {
+        let scale = w / (1. + product(row, base));
+        for (s, &a) in shares.iter_mut().zip(row) {
+            *s += scale * a;
+        }
+    }
+    for (s, &b) in shares.iter_mut().zip(base) {
+        *s *= b;
+    }
+}
+
+/// Batched homogeneous-logit FOCs when each product has one owner.
+/// `ends` are exclusive firm boundaries in product order. Margins and output
+/// use contiguous [block, product, draw] storage with 16 draws per block.
+#[inline]
+pub fn logit_residuals(
+    q: &[f64],
+    ends: &[usize],
+    alpha: f64,
+    margins: &[f64],
+    out: &mut [f64],
+) -> super::Result<()> {
+    const B: usize = 16;
+    let n = q.len();
+    super::require(
+        n > 0
+            && super::positive(&[alpha])
+            && super::positive(q)
+            && q.iter().sum::<f64>() < 1.
+            && ends.last() == Some(&n)
+            && ends[0] > 0
+            && ends.windows(2).all(|w| w[0] < w[1])
+            && !margins.is_empty()
+            && margins.len().is_multiple_of(n * B)
+            && out.len() == margins.len(),
+    )?;
+    for (m, y) in margins.chunks_exact(n * B).zip(out.chunks_exact_mut(n * B)) {
+        let m = m.as_chunks::<B>().0;
+        let y = y.as_chunks_mut::<B>().0;
+        let mut left = 0;
+        for &end in ends {
+            let mut total = [0.; B];
+            for (row, &w) in m[left..end].iter().zip(&q[left..end]) {
+                for i in 0..B {
+                    total[i] = w.mul_add(row[i], total[i]);
+                }
+            }
+            for ((row, dest), &share) in m[left..end]
+                .iter()
+                .zip(&mut y[left..end])
+                .zip(&q[left..end])
+            {
+                for i in 0..B {
+                    dest[i] = share * (-alpha).mul_add(row[i] - total[i], 1.);
+                }
+            }
+            left = end;
+        }
+    }
+    Ok(())
+}

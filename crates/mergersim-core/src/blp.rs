@@ -1,5 +1,7 @@
 //! Joint random coefficients demand and marginal cost estimation.
 use super::*;
+mod inference;
+pub use inference::*;
 /// Agent-specific survey weights and statistics. Cells include the outside good last.
 /// Second-choice cells use `[agent,first,second]`, first-choice cells `[agent,first]`.
 #[derive(Clone, Debug)]
@@ -44,6 +46,8 @@ pub struct Fit {
     pub moments: Vec<f64>,
     pub objective: Vec<f64>,
     pub feasibility: f64,
+    /// Singular values of the reduced moment Jacobian, largest first.
+    pub singular_values: Vec<f64>,
 }
 struct State {
     mom: Vec<f64>,
@@ -88,23 +92,47 @@ impl Data {
         let out = 1. - self.s.iter().sum::<f64>();
         require(self.s.len() == n && positive(&self.s) && out > 0.)?;
         let a = self.agents(t, &vec![0.; n])?;
-        let mut d: Vec<_> = self.s.iter().map(|x| (x / out).ln()).collect();
+        let log_s: Vec<_> = self.s.iter().map(|x| x.ln()).collect();
+        let mut d: Vec<_> = log_s.iter().map(|x| x - out.ln()).collect();
+        if a.len() == 1 {
+            for (j, v) in d.iter_mut().enumerate() {
+                *v += a[0].alpha * self.p[j] - a[0].utility[j];
+            }
+            require(finite(&d))?;
+            return Ok(d);
+        }
+        let mut mu = Vec::with_capacity(n * a.len());
+        let mut bounded = true;
+        for agent in &a {
+            for (u, p) in agent.utility.iter().zip(&self.p) {
+                let index = u - agent.alpha * p;
+                bounded &= index.abs() <= 300.;
+                mu.push(index.exp());
+            }
+        }
         let mut v = vec![0.; n];
         let mut pred = vec![0.; n];
         let mut residual = |x: &[f64], r: &mut [f64]| -> Result<f64> {
-            pred.fill(0.);
-            for z in &a {
-                for j in 0..n {
-                    v[j] = x[j] + z.utility[j] - z.alpha * self.p[j]
+            if bounded && x.iter().all(|v| v.abs() <= 300.) {
+                for (v, x) in v.iter_mut().zip(x) {
+                    *v = x.exp();
                 }
-                softmax(&mut v, true);
-                for j in 0..n {
-                    pred[j] += z.weight * v[j]
+                kernel::integrate(&mu, &v, &self.mass, &mut pred);
+            } else {
+                pred.fill(0.);
+                for z in &a {
+                    for j in 0..n {
+                        v[j] = x[j] + z.utility[j] - z.alpha * self.p[j]
+                    }
+                    softmax(&mut v, true);
+                    for j in 0..n {
+                        pred[j] += z.weight * v[j]
+                    }
                 }
             }
             require(positive(&pred))?;
             for j in 0..n {
-                r[j] = self.s[j].ln() - pred[j].ln()
+                r[j] = log_s[j] - pred[j].ln()
             }
             Ok(norm(r))
         };
@@ -156,13 +184,25 @@ impl Data {
         )?;
         let (mut num, mut den) = (0., 0.);
         for (i, z) in a.iter().enumerate() {
-            let mut v = super::equilibrium::diff(
-                &z.utility,
-                &self.p.iter().map(|x| x * z.alpha).collect::<Vec<_>>(),
-            );
-            v.push(0.);
+            let mut index: Vec<_> = z
+                .utility
+                .iter()
+                .zip(&self.p)
+                .map(|(u, p)| u - z.alpha * p)
+                .collect();
+            index.push(0.);
+            let mut v = index.clone();
             softmax(&mut v, false);
             for j in 0..l {
+                // Avoid subtracting near-unit first-choice probabilities from one.
+                let conditional = if m.second && v[j] > 0.5 {
+                    let mut alt = index.clone();
+                    alt[j] = f64::NEG_INFINITY;
+                    softmax(&mut alt, false);
+                    Some(alt)
+                } else {
+                    None
+                };
                 for k in 0..width {
                     if m.second && j == k {
                         continue;
@@ -171,13 +211,19 @@ impl Data {
                     let w = z.weight
                         * v[j]
                         * m.weights[idx]
-                        * if m.second { v[k] / (1. - v[j]) } else { 1. };
+                        * if let Some(ref other) = conditional {
+                            other[k]
+                        } else if m.second {
+                            v[k] / (1. - v[j])
+                        } else {
+                            1.
+                        };
                     num += w * m.values[idx];
                     den += w
                 }
             }
         }
-        require(den > 0.)?;
+        require(den > 0. && den.is_finite() && num.is_finite())?;
         Ok(num / den - m.target)
     }
 }
@@ -231,23 +277,26 @@ impl Problem {
             } else {
                 x[start..start + n].to_vec()
             };
-            let a = m.agents(&x[..k], &d)?;
-            for micro in &m.micro {
-                mom.push(m.survey(&a, micro)?)
-            }
-            let e = Demand::Mixed(a).evaluate(&m.p)?;
-            let mc = if c > 0 {
-                super::equilibrium::costs(&m.p, &e, &m.h)?
-            } else {
-                vec![]
-            };
-            for j in 0..n {
-                if x.len() > l {
-                    eq.push((e.q[j] / m.s[j]).ln())
+            let mut mc = vec![];
+            if c > 0 || x.len() > l || !m.micro.is_empty() {
+                let a = m.agents(&x[..k], &d)?;
+                for micro in &m.micro {
+                    mom.push(m.survey(&a, micro)?)
                 }
+                if c > 0 || x.len() > l {
+                    let e = Demand::Mixed(a).evaluate(&m.p)?;
+                    if c > 0 {
+                        mc = super::equilibrium::costs(&m.p, &e, &m.h)?;
+                    }
+                    if x.len() > l {
+                        eq.extend(e.q.iter().zip(&m.s).map(|(q, s)| q.ln() - s.ln()));
+                    }
+                }
+            }
+            for j in 0..n {
                 let xi = d[j] - dot(&m.x[j * b..][..b], &x[k..k + b]);
-                for i in 0..u {
-                    mom[i] += xi * m.zd[j * u + i] / count as f64
+                for (i, moment) in mom[..u].iter_mut().enumerate() {
+                    *moment += xi * m.zd[j * u + i] / count as f64
                 }
                 let mut omega = 0.;
                 if c > 0 {
@@ -279,6 +328,55 @@ impl Problem {
             self.weight.chunks(g.len()).map(|r| dot(r, g)).collect()
         }
     }
+    // Only the nonlinear prefix changes shares or recovered costs.
+    fn reduced_jacobian(&self, x: &[f64]) -> Result<Vec<f64>> {
+        let (b, c, u, v, count) = self.dims()?;
+        let k = self.random;
+        let n = x.len();
+        require(n == k + b + c)?;
+        let linear = c == 0
+            && self
+                .markets
+                .iter()
+                .all(|m| m.mass.len() == 1 && m.micro.is_empty());
+        let nonlinear = if linear {
+            vec![0.; u * k]
+        } else {
+            jacobian(&x[..k], |theta| {
+                let mut trial = x.to_vec();
+                trial[..k].copy_from_slice(theta);
+                self.moments(&trial)
+            })?
+        };
+        let mut j = vec![0.; n * (nonlinear.len() / k)];
+        for (row, col) in j.chunks_exact_mut(n).zip(nonlinear.chunks_exact(k)) {
+            row[..k].copy_from_slice(col);
+        }
+        for market in &self.markets {
+            for i in 0..market.p.len() {
+                for h in 0..u {
+                    if linear {
+                        for a in 0..k {
+                            j[h * n + a] += market.zd[i * u + h]
+                                * (market.income[a] * market.p[i] - market.tastes[i * k + a])
+                                / count as f64;
+                        }
+                    }
+                    for a in 0..b {
+                        j[h * n + k + a] -=
+                            market.zd[i * u + h] * market.x[i * b + a] / count as f64;
+                    }
+                }
+                for h in 0..v {
+                    for a in 0..c {
+                        j[(u + h) * n + k + b + a] -=
+                            market.zs[i * v + h] * market.cost_x[i * c + a] / count as f64;
+                    }
+                }
+            }
+        }
+        Ok(j)
+    }
     /// Damped Gauss-Newton with equality-constrained KKT steps for MPEC.
     pub fn fit(&self, initial: &[f64], strategy: Strategy, tol: f64, limit: usize) -> Result<Fit> {
         let (b, c, _, _, _) = self.dims()?;
@@ -288,9 +386,7 @@ impl Problem {
         let init = self.state(&x)?;
         let m = init.mom.len();
         require(m >= l)?;
-        if !self.weight.is_empty() {
-            bootstrap::cholesky(&self.weight, m)?;
-        }
+        let root = self.weight_root(m)?;
         if matches!(strategy, Strategy::Mpec) {
             x.extend(init.delta)
         }
@@ -298,36 +394,67 @@ impl Problem {
         let r = n - l;
         let size = n + r;
         let mut objective = vec![];
-        let mut ridge = 1e-7;
+        let mut ridge = if r == 0
+            && c == 0
+            && self
+                .markets
+                .iter()
+                .all(|m| m.mass.len() == 1 && m.micro.is_empty())
+        {
+            0.
+        } else {
+            1e-7
+        };
         for _ in 0..limit {
             let s = self.state(&x)?;
             let wg = self.weight_vec(&s.mom);
             let loss = dot(&wg, &s.mom);
             objective.push(loss);
-            let j = jacobian(&x, |z| {
-                let mut t = self.state(z)?;
-                t.mom.extend(t.eq);
-                Ok(t.mom)
-            })?;
-            let mut mat = vec![0.; size * size];
-            let mut rhs = vec![0.; size];
-            for i in 0..n {
-                let col: Vec<_> = (0..m).map(|h| j[h * n + i]).collect();
-                let w = self.weight_vec(&col);
-                rhs[i] = -dot(&col, &wg);
-                for a in 0..n {
-                    mat[i * size + a] = (0..m).map(|h| w[h] * j[h * n + a]).sum()
+            let j = if r == 0 {
+                self.reduced_jacobian(&x)?
+            } else {
+                jacobian(&x, |z| {
+                    let mut t = self.state(z)?;
+                    t.mom.extend(t.eq);
+                    Ok(t.mom)
+                })?
+            };
+            let step = if r == 0 {
+                inference::least_squares(&root, &j, &s.mom, n, self.random, ridge)?
+            } else {
+                let mut mat = vec![0.; size * size];
+                let mut rhs = vec![0.; size];
+                for i in 0..n {
+                    let col: Vec<_> = (0..m).map(|h| j[h * n + i]).collect();
+                    let w = self.weight_vec(&col);
+                    rhs[i] = -dot(&col, &wg);
+                    for a in 0..n {
+                        mat[i * size + a] = (0..m).map(|h| w[h] * j[h * n + a]).sum()
+                    }
+                    mat[i * size + i] += ridge;
+                    for h in 0..r {
+                        mat[i * size + n + h] = j[(m + h) * n + i];
+                        mat[(n + h) * size + i] = j[(m + h) * n + i];
+                        rhs[n + h] = -s.eq[h]
+                    }
                 }
-                mat[i * size + i] += ridge;
-                for h in 0..r {
-                    mat[i * size + n + h] = j[(m + h) * n + i];
-                    mat[(n + h) * size + i] = j[(m + h) * n + i];
-                    rhs[n + h] = -s.eq[h]
-                }
-            }
-            let step = solve(mat, rhs, size)?;
-            if norm(&step[..n]) <= tol * (1. + norm(&x)) && norm(&s.eq) <= tol && ridge <= 1e-5 {
+                solve(mat, rhs, size)?
+            };
+            // A small step under heavy damping alone cannot establish stationarity.
+            let stationary = if r == 0 && ridge > 1e-5 {
+                (0..n).all(|i| (0..m).map(|a| j[a * n + i] * wg[a]).sum::<f64>().abs() <= tol)
+            } else {
+                ridge <= 1e-5 && norm(&step[..n]) <= tol * (1. + norm(&x))
+            };
+            if stationary && norm(&s.eq) <= tol {
+                let reduced = if r == 0 {
+                    j
+                } else {
+                    self.reduced_jacobian(&x[..l])?
+                };
+                let singular_values = inference::identified(&reduced, m, l)?;
                 return Ok(Fit {
+                    singular_values,
                     parameters: x[..l].to_vec(),
                     delta: s.delta,
                     moments: s.mom,
@@ -351,9 +478,17 @@ impl Problem {
                 scale *= 0.5
             }
             if accepted {
-                ridge = (ridge * 0.25).max(1e-12)
+                // Persistent backtracking signals missing nonlinear curvature.
+                // Increase damping on tastes, leaving the linear IV columns free.
+                ridge = if r == 0 && scale < 0.25 {
+                    (ridge.max(1e-6) / scale).min(1e8)
+                } else if r == 0 && scale < 1. {
+                    ridge
+                } else {
+                    (ridge * 0.25).max(1e-12)
+                }
             } else {
-                ridge *= 10.;
+                ridge = (ridge * 10.).max(1e-12);
                 if ridge > 1e8 {
                     return Err("GMM line search failed");
                 }
@@ -379,7 +514,13 @@ impl Problem {
         let mut out = vec![0.; 2 * n * t.len()];
         for p in realizations {
             require(
-                p.dims()? == self.dims()? && p.random == self.random && p.log_cost == self.log_cost,
+                p.markets
+                    .iter()
+                    .map(|m| m.p.len())
+                    .eq(self.markets.iter().map(|m| m.p.len()))
+                    && p.dims()? == self.dims()?
+                    && p.random == self.random
+                    && p.log_cost == self.log_cost,
             )?;
             let j = jacobian(t, |x| Ok(p.state(x)?.errors))?;
             for (a, v) in out.iter_mut().zip(j) {
@@ -392,31 +533,100 @@ impl Problem {
         Ok(out)
     }
 }
+/// A validated, sorted market characteristic and dense firm indices.
+/// Reuse across local-instrument thresholds without sorting again.
+pub struct LocalColumn<'a> {
+    x: &'a [f64],
+    firms: &'a [usize],
+    size: usize,
+}
+
+impl<'a> LocalColumn<'a> {
+    pub fn new(x: &'a [f64], firms: &'a [usize]) -> Result<Self> {
+        require(!x.is_empty() && firms.len() == x.len() && x.is_sorted() && finite(x))?;
+        let largest = *firms.iter().max().unwrap();
+        require(largest < x.len())?;
+        Ok(Self {
+            x,
+            firms,
+            size: largest + 1,
+        })
+    }
+    /// Writes interleaved counts of other same-firm and rival products.
+    pub fn counts(&self, scale: f64, counts: &mut [usize], out: &mut [f64]) -> Result<()> {
+        let Self { x, firms, size } = *self;
+        let n = x.len();
+        require(counts.len() >= size && out.len() == 2 * n && scale.is_finite() && scale >= 0.)?;
+        if scale == 0. {
+            out.fill(0.);
+            return Ok(());
+        }
+        counts[..size].fill(0);
+        let (mut left, mut right) = (0, 0);
+        for (i, &center) in x.iter().enumerate() {
+            while right < n && x[right] - center < scale {
+                counts[firms[right]] += 1;
+                right += 1;
+            }
+            while center - x[left] >= scale {
+                counts[firms[left]] -= 1;
+                left += 1;
+            }
+            let own = counts[firms[i]];
+            out[2 * i] = (own - 1) as f64;
+            out[2 * i + 1] = (right - left - own) as f64;
+        }
+        Ok(())
+    }
+}
+
 /// Gandhi-Houde local counts or squared distances. Same-firm columns precede rival columns.
 /// Supply pooled ordered-pair standard deviations for local instruments.
 pub fn differentiation(firm: &[usize], x: &[f64], local: Option<&[f64]>) -> Result<Vec<f64>> {
     let n = firm.len();
     require(n > 0 && !x.is_empty() && x.len().is_multiple_of(n) && finite(x))?;
     let k = x.len() / n;
-    if let Some(s) = local {
-        require(s.len() == k && finite(s) && s.iter().all(|x| *x >= 0.))?
-    }
     let mut z = vec![0.; 2 * n * k];
+    if let Some(s) = local {
+        require(s.len() == k)?;
+        let mut labels = firm.to_vec();
+        labels.sort_unstable();
+        labels.dedup();
+        let dense: Vec<_> = firm
+            .iter()
+            .map(|f| labels.binary_search(f).unwrap())
+            .collect();
+        let mut order: Vec<_> = (0..n).collect();
+        let mut values = vec![0.; n];
+        let mut firms = vec![0; n];
+        let mut counts = vec![0; labels.len()];
+        let mut result = vec![0.; 2 * n];
+        for h in 0..k {
+            order.sort_unstable_by(|&i, &j| x[i * k + h].total_cmp(&x[j * k + h]));
+            for (r, &i) in order.iter().enumerate() {
+                values[r] = x[i * k + h];
+                firms[r] = dense[i];
+            }
+            LocalColumn::new(&values, &firms)?.counts(s[h], &mut counts, &mut result)?;
+            for (r, &i) in order.iter().enumerate() {
+                z[2 * i * k + h] = result[2 * r];
+                z[(2 * i + 1) * k + h] = result[2 * r + 1];
+            }
+        }
+        return Ok(z);
+    }
     for i in 0..n {
         for j in 0..n {
             if i != j {
                 let offset = (2 * i + usize::from(firm[i] != firm[j])) * k;
                 for h in 0..k {
                     let d = x[i * k + h] - x[j * k + h];
-                    z[offset + h] += if let Some(s) = local {
-                        f64::from(d.abs() < s[h])
-                    } else {
-                        d * d
-                    }
+                    z[offset + h] += d * d;
                 }
             }
         }
     }
+    require(finite(&z))?;
     Ok(z)
 }
 
@@ -437,6 +647,9 @@ impl Problem {
         let m = state.mom.len();
         let k = m - u - v;
         require(survey.len() == k * k && finite(survey))?;
+        if k > 0 {
+            bootstrap::cholesky(survey, k)?;
+        }
         let mut result = vec![0.; m * m];
         for i in 0..k {
             for j in 0..k {
@@ -448,13 +661,13 @@ impl Problem {
         for market in &self.markets {
             for j in 0..market.p.len() {
                 let e = errors.next().unwrap();
-                for a in 0..u + v {
+                for (a, score) in scores.iter_mut().enumerate() {
                     let value = if a < u {
                         market.zd[j * u + a] * e[0]
                     } else {
                         market.zs[j * v + a - u] * e[1]
                     };
-                    scores[a] += (value - state.mom[a]) / n as f64;
+                    *score += (value - state.mom[a]) / n as f64;
                 }
                 if !cluster || j + 1 == market.p.len() {
                     for i in 0..u + v {
@@ -500,7 +713,7 @@ impl Problem {
             weight: weight.clone(),
         };
         let second = p.fit(&first.parameters, strategy, tol, limit)?;
-        let g = jacobian(&second.parameters, |t| self.moments(t))?;
+        let g = self.reduced_jacobian(&second.parameters)?;
         let s = self.covariance(&second.parameters, survey, cluster)?;
         let mut gt_w = vec![0.; n * m];
         let mut bread = vec![0.; n * n];
@@ -579,14 +792,16 @@ pub fn local_scales(markets: &[(&[f64], usize)]) -> Result<Vec<f64>> {
     for &(x, n) in markets {
         require(n > 0 && k > 0 && x.len() == n * k && finite(x))?;
         count += n * (n - 1);
-        for i in 0..n {
-            for j in 0..i {
-                for a in 0..k {
-                    sum[a] += 2. * (x[i * k + a] - x[j * k + a]).powi(2)
-                }
-            }
+        // Sum of squared ordered differences equals 2 n times the centered sum of squares.
+        for a in 0..k {
+            let mean = x.chunks_exact(k).map(|r| r[a] - x[a]).sum::<f64>() / n as f64;
+            let centered = x
+                .chunks_exact(k)
+                .map(|r| (r[a] - x[a] - mean).powi(2))
+                .sum::<f64>();
+            sum[a] += 2. * n as f64 * centered;
         }
     }
-    require(count > 0)?;
+    require(count > 0 && finite(&sum))?;
     Ok(sum.iter().map(|x| (x / count as f64).sqrt()).collect())
 }

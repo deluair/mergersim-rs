@@ -6,6 +6,8 @@ license = "MIT"
 repository = "https://github.com/deluair/mergersim-rs"
 description = "Horizontal merger simulation and BLP estimation (cli)"
 [dependencies]
+csv = "1.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 mergersim-core = { path = "../mergersim-core", version = "0.1" }
 [[bin]]
 name = "mergersim"

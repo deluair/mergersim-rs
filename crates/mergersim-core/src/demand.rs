@@ -365,9 +365,13 @@ impl Demand {
             Self::Mixed(_) | Self::Nested { .. } => Ok(v.surplus - u.surplus),
             Self::Aids { budget, beta, .. } => {
                 let log_b = |z: &[f64]| z.iter().zip(beta).map(|(x, b)| b * x.ln()).sum::<f64>();
-                Ok(budget * (1. - (v.surplus - u.surplus * (log_b(r) - log_b(p)).exp()).exp()))
+                Ok(-budget * (v.surplus - u.surplus * (log_b(r) - log_b(p)).exp()).exp_m1())
             }
-            _ => {
+            Self::Linear { .. } => {
+                let step = super::equilibrium::diff(p, r);
+                Ok((dot(&step, &u.q) + dot(&step, &v.q)) * 0.5)
+            }
+            Self::LogLinear { .. } => {
                 let step: Vec<_> = p.iter().zip(r).map(|(x, y)| x - y).collect();
                 let mut sum = 0.;
                 for k in 0..=128 {

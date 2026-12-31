@@ -5,3 +5,6 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/deluair/mergersim-rs"
 description = "Horizontal merger simulation and BLP estimation (core)"
+
+[dependencies]
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }

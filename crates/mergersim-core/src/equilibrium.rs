@@ -196,6 +196,11 @@ impl Market<'_> {
                 && positive(&[o.tol, o.damping])
                 && o.damping <= 1.,
         )?;
+        if matches!(o.method, Method::Zeta)
+            && !matches!(self.demand, Demand::Mixed(_) | Demand::Nested { .. })
+        {
+            return Err("zeta requires discrete-choice demand");
+        }
         let start = self.demand.evaluate(&p)?;
         if let (Demand::Mixed(agents), Method::Zeta) = (self.demand, o.method) {
             let mut buf = kernel::MixedBuffer::new(n);
@@ -206,8 +211,8 @@ impl Market<'_> {
             for iteration in 0..=o.limit {
                 let err = norm(&buf.f);
                 residuals.push(err);
-                for i in 0..n {
-                    step[i] = buf.f[i] / buf.lambda[i]
+                for (i, change) in step.iter_mut().enumerate() {
+                    *change = buf.f[i] / buf.lambda[i]
                 }
                 if err.max(norm(&step)) <= o.tol {
                     let e = self.demand.evaluate(&p)?;
@@ -276,13 +281,7 @@ impl Market<'_> {
             }
             let step = match o.method {
                 Method::Newton => solve(self.derivative(&p, c, self.post)?, f, n)?,
-                Method::Zeta => {
-                    require(matches!(
-                        self.demand,
-                        Demand::Mixed(_) | Demand::Nested { .. }
-                    ))?;
-                    f.iter().zip(e.lambda).map(|(x, l)| x / l).collect()
-                }
+                Method::Zeta => f.iter().zip(e.lambda).map(|(x, l)| x / l).collect(),
             };
             let mut a = o.damping;
             loop {
@@ -317,6 +316,9 @@ pub fn cournot(intercept: &[f64], b: &[f64], c: &[f64], h: &[f64]) -> Result<Cou
     require(
         intercept.len() == n && b.len() == n * n && finite(b) && finite(c) && finite(intercept),
     )?;
+    if (0..n * n).any(|k| b[k] != b[(k % n) * n + k / n]) {
+        return Err("Cournot surplus requires symmetric inverse demand");
+    }
     let a: Vec<_> = (0..n * n)
         .map(|k| b[k] + h[k] * b[(k % n) * n + k / n])
         .collect();
