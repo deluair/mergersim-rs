@@ -1,0 +1,15 @@
+[package]
+name = "mergersim-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/mergersim-rs"
+description = "Horizontal merger simulation and BLP estimation (cli)"
+[dependencies]
+mergersim-core = { path = "../mergersim-core", version = "0.1" }
+[[bin]]
+name = "mergersim"
+path = "src/main.rs"
+[[bin]]
+name = "kernel"
+path = "src/kernel.rs"

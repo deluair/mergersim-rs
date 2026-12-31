@@ -1,0 +1,7 @@
+[package]
+name = "mergersim-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/mergersim-rs"
+description = "Horizontal merger simulation and BLP estimation (core)"
